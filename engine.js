@@ -7,16 +7,22 @@ export const range = (a, b) => { const r = []; for (let d = a; d <= b; d = addDa
 export const localDate = (d = new Date()) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
+export const CUR = ['USD', 'EUR', 'GBP', 'CHF'], PLACES = ['tarjeta', 'efectivo']; // `tarjeta` = billetera virtual
+export const zeroFunds = () => ({ tarjeta: { USD: 0, EUR: 0, GBP: 0, CHF: 0 }, efectivo: { USD: 0, EUR: 0, GBP: 0, CHF: 0 } });
+
 export const emptyState = () => ({
-  v: 1,
+  v: 2,
+  // Saldos iniciales, cada uno en su moneda. El saldo actual sale de restarles lo pagado.
+  funds: zeroFunds(),
   settings: {
-    start: localDate(), end: addDays(localDate(), 30), total: 0, buffer: 0, nightEstimate: 40,
+    start: localDate(), end: addDays(localDate(), 30), ready: false, buffer: 0, nightEstimate: 40,
     rates: { USD: 1, EUR: 1.0695, GBP: 1.2775, CHF: 1.1563 }, ratesDate: '2026-12-24',
     cityFactors: {}, lastExport: null, lastCur: 'EUR', lastPay: 'tarjeta', lastCat: 'comida',
   },
   nights: {},    // fecha -> {type: free|paid|transit|tbd, city, amount, cur, rate?, status: pending|paid|pre}
   bookings: [],  // {id, name, date, amount, cur, rate?, status}
-  transfers: [], // {id, date, amount, cur, rate, dir: toCash|toWallet}: mueve plata, no la gasta
+  // Lo pagado sale de un saldo: `pay` (lugar) y `from` (moneda). Si `from` no es `cur`, `debit` es lo descontado.
+  transfers: [], // {id, date, a: {place, cur, amount}, b: {place, cur, amount}}: de `a` a `b`, no es gasto
   expenses: [],  // {id, date, amount, cur, rate, cat, pay, note, owed?, settled?}
 });
 
@@ -53,23 +59,37 @@ export function cityOn(state, date) {
   return '';
 }
 
+export function balances(state) {
+  const b = structuredClone(state.funds);
+  const out = (x, back = 0) => {
+    const from = x.from || x.cur, v = from === x.cur ? x.amount : x.debit;
+    b[x.pay || 'tarjeta'][from] -= v * (1 - back);
+  };
+  for (const d of range(state.settings.start, addDays(state.settings.end, -1))) {
+    const n = state.nights[d]; if (n?.type === 'paid' && n.status === 'paid') out(n);
+  }
+  for (const x of state.bookings) if (x.status === 'paid') out(x);
+  for (const e of state.expenses) out(e, e.settled && e.amount ? Math.min(e.owed || 0, e.amount) / e.amount : 0);
+  for (const { a, b: to } of state.transfers) { b[a.place][a.cur] -= a.amount; b[to.place][to.cur] += to.amount; }
+  for (const p of PLACES) for (const k of CUR) b[p][k] = Math.round(b[p][k] * 1e6) / 1e6;
+  return b;
+}
+
 export function compute(state, today) {
   const s = state.settings, days = range(s.start, s.end), nights = days.slice(0, -1);
-  let notesOut = 0; // lo pagado con billetes, en USD
-  const byCash = (x, v) => { if (x.pay === 'efectivo') notesOut += v; };
   let lodgingPaid = 0, lodgingPending = 0, tbd = 0, unconfirmed = 0;
   const count = { free: 0, paid: 0, transit: 0, tbd: 0 };
   for (const d of nights) {
     const n = nightOf(state, d), c = nightCost(state, n);
     count[n.type]++;
     if (n.type === 'tbd') tbd += c;
-    if (n.type === 'paid' && n.status === 'paid') { lodgingPaid += c; byCash(n, c); } else lodgingPending += c;
+    if (n.type === 'paid' && n.status === 'paid') lodgingPaid += c; else lodgingPending += c;
     if (d < today && (n.type === 'tbd' || (n.type === 'paid' && n.status === 'pending'))) unconfirmed++;
   }
   let bookPaid = 0, bookPending = 0;
   for (const b of state.bookings) {
     if (b.status === 'pre') continue;
-    if (b.status === 'paid') { bookPaid += usd(b, s.rates); byCash(b, usd(b, s.rates)); } else bookPending += usd(b, s.rates);
+    if (b.status === 'paid') bookPaid += usd(b, s.rates); else bookPending += usd(b, s.rates);
   }
   // Presupuesto diario: solo mi parte. Caja: también lo que me deben y no devolvieron.
   let before = 0, spentToday = 0, owed = 0, spent = 0;
@@ -77,31 +97,28 @@ export function compute(state, today) {
     const debt = Math.min(e.owed || 0, e.amount) * e.rate, mine = e.amount * e.rate - debt;
     spent += mine;
     if (!e.settled) owed += debt;
-    byCash(e, mine + (e.settled ? 0 : debt));
     if (e.date < today || e.date < s.start) before += mine;
     else if (e.date === today) spentToday += mine;
   }
   // Fechas posteriores a hoy: ya se gastaron, así que también se descuentan.
   const future = spent - before - spentToday;
-  const daily = s.total - s.buffer - lodgingPaid - lodgingPending - bookPaid - bookPending;
+  const pots = balances(state);
+  const cash = PLACES.reduce((a, p) => a + CUR.reduce((x, k) => x + pots[p][k] * s.rates[k], 0), 0);
+  // Se parte de la plata real de hoy: así pesan los cambios de moneda y la cotización de cada saldo.
+  const available = cash + owed - lodgingPending - bookPending - s.buffer + spentToday;
+  const daily = available + before + future;
   const phase = today < s.start ? 'before' : today > s.end ? 'after' : 'during';
   const weight = d => s.cityFactors?.[cityOn(state, d)] || 1;
   const left = phase === 'after' ? [] : days.filter(d => d >= today);
   const wLeft = left.reduce((a, d) => a + weight(d), 0), wAll = days.reduce((a, d) => a + weight(d), 0);
-  const available = daily - before - future;
   const ref = phase === 'before' ? s.start : today;
   const perDay = left.length ? available * weight(ref) / wLeft : 0;
   const after = left.filter(d => d > ref);
   const wAfter = after.reduce((a, d) => a + weight(d), 0);
   const tomorrow = after.length ? (available - spentToday) * weight(after[0]) / wAfter : 0;
   const expected = phase === 'before' ? 0 : daily * (wAll - wLeft) / wAll;
-  const cash = s.total - lodgingPaid - bookPaid - spent - owed;
-  const moved = (state.transfers || []).reduce((a, x) => a + (x.dir === 'toCash' ? 1 : -1) * x.amount * x.rate, 0);
-  // `notes` = efectivo; el resto de la plata está en la billetera. Sin contar el efectivo todavía: null.
-  const counted = typeof s.cashStart === 'number';
-  const notes = (counted ? s.cashStart : 0) + moved - notesOut;
   return {
-    counted, notes, wallet: cash - notes,
+    pots,
     phase, daysTotal: days.length, daysLeft: left.length, dayNumber: days.length - left.length + 1,
     nights: nights.length, count, lodgingPaid, lodgingPending, tbdReserve: tbd, unconfirmed,
     bookPaid, bookPending, spent, spentToday, owed, cash, daily, available,
@@ -111,23 +128,45 @@ export function compute(state, today) {
   };
 }
 
+const isDate = d => typeof d === 'string' && /^\d{4}-\d\d-\d\d$/.test(d) && !isNaN(Date.parse(d));
+const num = n => typeof n === 'number' && isFinite(n) && n >= 0;
+const isCur = c => CUR.includes(c), isId = i => typeof i === 'string' && /^[\w-]+$/.test(i);
+const obj = o => !!o && typeof o === 'object' && !Array.isArray(o);
+
+function common(x) {
+  const status = v => ['pending', 'paid', 'pre'].includes(v), rate = r => r === undefined || (num(r) && r > 0);
+  const pay = p => p === undefined || PLACES.includes(p), s = x?.settings;
+  return obj(x) && obj(s) && isDate(s.start) && isDate(s.end) && s.start < s.end && diffDays(s.start, s.end) <= 366
+    && num(s.buffer) && num(s.nightEstimate) && CUR.every(c => num(s.rates?.[c]) && s.rates[c] > 0)
+    && obj(x.nights) && Object.entries(x.nights).every(([d, n]) => isDate(d) && ['free', 'paid', 'transit', 'tbd'].includes(n?.type)
+      && (n.type !== 'paid' || (num(n.amount) && isCur(n.cur) && status(n.status) && rate(n.rate) && pay(n.pay))))
+    && Array.isArray(x.bookings) && x.bookings.every(b => isId(b?.id) && isDate(b.date) && num(b.amount) && isCur(b.cur) && status(b.status) && rate(b.rate) && pay(b.pay))
+    && Array.isArray(x.expenses) && x.expenses.every(e => isId(e?.id) && isDate(e.date) && num(e.amount) && isCur(e.cur) && num(e.rate) && e.rate > 0 && pay(e.pay));
+}
+
 export function validate(x) {
-  const date = d => typeof d === 'string' && /^\d{4}-\d\d-\d\d$/.test(d) && !isNaN(Date.parse(d));
-  const num = n => typeof n === 'number' && isFinite(n) && n >= 0;
-  const cur = c => ['USD', 'EUR', 'GBP', 'CHF'].includes(c), status = v => ['pending', 'paid', 'pre'].includes(v);
-  const rate = r => r === undefined || (num(r) && r > 0), id = i => typeof i === 'string' && /^[\w-]+$/.test(i);
-  const s = x?.settings;
-  const ok = x?.v === 1 && s && date(s.start) && date(s.end) && s.start < s.end && diffDays(s.start, s.end) <= 366
-    && num(s.total) && num(s.buffer) && num(s.nightEstimate)
-    && ['USD', 'EUR', 'GBP', 'CHF'].every(c => num(s.rates?.[c]) && s.rates[c] > 0)
-    && x.nights && typeof x.nights === 'object' && !Array.isArray(x.nights)
-    && Object.entries(x.nights).every(([d, n]) => date(d) && ['free', 'paid', 'transit', 'tbd'].includes(n?.type)
-      && (n.type !== 'paid' || (num(n.amount) && cur(n.cur) && status(n.status) && rate(n.rate))))
-    && Array.isArray(x.bookings) && x.bookings.every(b => id(b?.id) && date(b.date) && num(b.amount) && cur(b.cur) && status(b.status) && rate(b.rate))
-    && Array.isArray(x.expenses) && x.expenses.every(e => id(e?.id) && date(e.date) && num(e.amount) && cur(e.cur) && num(e.rate) && e.rate > 0);
-  const pay = p => p === undefined || ['efectivo', 'tarjeta'].includes(p);
-  return !!ok && (s.cashStart == null || Number.isFinite(s.cashStart))
-    && [...Object.values(x.nights), ...x.bookings, ...x.expenses].every(o => pay(o.pay))
-    && (x.transfers === undefined || (Array.isArray(x.transfers) && x.transfers.every(m => id(m?.id) && date(m.date)
-      && num(m.amount) && cur(m.cur) && num(m.rate) && m.rate > 0 && ['toCash', 'toWallet'].includes(m.dir))));
+  const src = o => (o.from === undefined || isCur(o.from)) && (!o.from || o.from === o.cur || num(o.debit));
+  const side = m => obj(m) && PLACES.includes(m.place) && isCur(m.cur) && num(m.amount);
+  return x?.v === 2 && common(x)
+    && obj(x.funds) && PLACES.every(p => obj(x.funds[p]) && CUR.every(c => Number.isFinite(x.funds[p][c])))
+    && [...Object.values(x.nights), ...x.bookings, ...x.expenses].every(src)
+    && Array.isArray(x.transfers) && x.transfers.every(m => isId(m?.id) && isDate(m.date) && side(m.a) && side(m.b));
+}
+
+// Versión 1: un solo total en USD. Todo lo pagado se descuenta de los saldos en USD, así los totales no cambian.
+export function upgrade(x) {
+  if (validate(x)) return x;
+  if (x?.v !== 1 || !common(x) || !num(x.settings.total)) return null;
+  const y = structuredClone(x), s = y.settings, notes = Number.isFinite(s.cashStart) ? s.cashStart : 0;
+  y.v = 2; y.funds = zeroFunds(); y.funds.efectivo.USD = notes; y.funds.tarjeta.USD = s.total - notes;
+  s.ready = s.total > 0; delete s.total; delete s.cashStart;
+  const pin = o => { if (o.cur !== 'USD') { o.from = 'USD'; o.debit = o.amount * (o.rate ?? s.rates[o.cur]); o.auto = true; } };
+  Object.values(y.nights).forEach(n => { if (n.type === 'paid' && n.status === 'paid') pin(n); });
+  y.bookings.forEach(b => { if (b.status === 'paid') pin(b); });
+  y.expenses.forEach(pin);
+  y.transfers = (Array.isArray(x.transfers) ? x.transfers : []).map(m => {
+    const w = { place: 'tarjeta', cur: 'USD', amount: m.amount * m.rate }, c = { ...w, place: 'efectivo' };
+    return { id: m.id, date: m.date, ...(m.dir === 'toCash' ? { a: w, b: c } : { a: c, b: w }) };
+  });
+  return validate(y) ? y : null;
 }

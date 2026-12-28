@@ -1,11 +1,11 @@
-import { emptyState, compute, addDays, range, localDate, parseAmount, validate, nightOf, nightCost, cityOn, toUSD } from './engine.js';
+import { emptyState, compute, addDays, range, localDate, parseAmount, validate, nightOf, nightCost, cityOn, toUSD, balances, zeroFunds, upgrade, CUR, PLACES } from './engine.js';
 
-const KEY = 'viaje.v1', PREVIEW = typeof sample === 'function';
+// La clave anterior (viaje.v1) no se borra: queda como respaldo de la versión 1.
+const KEY = 'viaje.v2', OLD = 'viaje.v1', PREVIEW = typeof sample === 'function';
 const CURS = { USD: 'USD', EUR: '€', GBP: '£', CHF: 'CHF' };
 const CATS = { comida: 'Comer afuera', super: 'Súper', transporte: 'Transporte', salidas: 'Salidas', entradas: 'Entradas', compras: 'Compras', otros: 'Otros' };
 // La clave `tarjeta` viene de la primera versión; se conserva para no migrar datos.
 const PAYS = { efectivo: 'Efectivo', tarjeta: 'Billetera virtual' };
-const DIRS = { toCash: 'Saqué efectivo', toWallet: 'Cargué la billetera' };
 const NTYPES = { free: 'Gratis', paid: 'Paga', transit: 'En viaje', tbd: 'Sin definir' };
 const STATUS = { pending: 'Falta pagar', paid: 'Ya lo pagué', pre: 'No sale de este presupuesto' };
 
@@ -20,7 +20,7 @@ const conv = x => x / state.settings.rates[disp()];
 const unit = () => CURS[disp()];
 const usd = x => `<span class="num">${disp() === 'GBP' ? `£ ${n0(conv(x))}` : `${n0(conv(x))} ${unit()}`}</span>`;
 const spentIn = e => e.cur === disp() ? e.amount : conv(e.amount * e.rate);
-const picker = () => `<label class="disp"><span>Ver en</span><select id="disp">${Object.keys(CURS).map(k => `<option value="${k}" ${k === disp() ? 'selected' : ''}>${k}</option>`).join('')}</select></label>`;
+const picker = sep => `<label class="disp"><span>Ver en</span><select id="disp">${Object.keys(CURS).map(k => `<option value="${k}" ${k === disp() && !(sep && state.settings.split) ? 'selected' : ''}>${k}</option>`).join('')}${sep ? `<option value="sep" ${state.settings.split ? 'selected' : ''}>Cada una</option>` : ''}</select></label>`;
 const money = (x, c) => c === 'EUR' ? `${n2(x)} €` : c === 'GBP' ? `£ ${n2(x)}` : `${n2(x)} ${c}`;
 const inputNum = x => x ? String(x).replace('.', ',') : '';
 const fdate = (d, o) => new Intl.DateTimeFormat('es-AR', { timeZone: 'UTC', ...o }).format(new Date(d + 'T00:00:00Z'));
@@ -34,9 +34,9 @@ const today = () => simDate || localDate();
 /* ---------- Almacenamiento ---------- */
 function load() {
   let raw = null;
-  try { raw = localStorage.getItem(KEY); } catch { storageError = 'Este navegador no deja guardar datos. Lo que cargues se pierde al cerrar.'; }
+  try { raw = localStorage.getItem(KEY) || (PREVIEW ? null : localStorage.getItem(OLD)); } catch { storageError = 'Este navegador no deja guardar datos. Lo que cargues se pierde al cerrar.'; }
   if (!raw) return PREVIEW ? sample() : emptyState();
-  try { const x = JSON.parse(raw); if (validate(x)) { x.transfers ??= []; return x; } } catch {}
+  try { const x = JSON.parse(raw); const y = upgrade(x); if (y) return y; } catch {}
   // Nunca pisar datos ilegibles: se apartan para poder recuperarlos.
   try { localStorage.setItem('viaje.danado.' + Date.now(), raw); } catch {}
   storageError = 'No se pudieron leer los datos guardados. Se apartó una copia; importá tu último respaldo desde Ajustes.';
@@ -59,7 +59,7 @@ function toast(msg, action, fn) {
 /* ---------- Pantallas ---------- */
 const expenseRow = e => `<li><button class="row" data-act="edit-expense" data-id="${esc(e.id)}">
   <span><b>${esc(e.note || CATS[e.cat] || 'Gasto')}</b><small>${esc(e.note ? (CATS[e.cat] || 'Gasto') + ', ' : '')}${esc((PAYS[e.pay] || '').toLowerCase())}</small></span>
-  <span class="num">${esc(money(e.amount, e.cur))}${e.cur !== disp() ? `<small>${money(+spentIn(e).toFixed(2), disp())}</small>` : ''}</span></button></li>`;
+  <span class="num">${esc(money(e.amount, e.cur))}${e.cur !== disp() && !(view === 'gastos' && state.settings.split) ? `<small>${money(+spentIn(e).toFixed(2), disp())}</small>` : ''}</span></button></li>`;
 
 function notices(c) {
   const out = [], s = state.settings;
@@ -72,13 +72,23 @@ function notices(c) {
   return out.join('');
 }
 
+function potsTable(c) {
+  const used = CUR.filter(k => PLACES.some(p => Math.abs(c.pots[p][k]) >= .005)), cols = used.length ? used : ['USD'];
+  const cell = x => `<td class="${x < -.005 ? 'bad' : ''}">${n0(x)}</td>`, neg = cols.some(k => PLACES.some(p => c.pots[p][k] < -.5));
+  return `<table class="pots"><thead><tr><td></td>${cols.map(k => `<th scope="col">${CURS[k]}</th>`).join('')}</tr></thead><tbody>
+    ${PLACES.map(p => `<tr><th scope="row">${PLACE[p]}</th>${cols.map(k => cell(c.pots[p][k])).join('')}</tr>`).join('')}
+    <tr class="sum"><th scope="row">Total</th>${cols.map(k => cell(c.pots.tarjeta[k] + c.pots.efectivo[k])).join('')}</tr></tbody></table>
+    ${neg ? '<p class="bad" style="margin-top:10px">Hay un saldo negativo. Anotá el cambio de moneda que falte o corregí tus saldos.</p>' : ''}
+    <div class="btns"><button class="btn" data-act="transfer">Mover o cambiar</button><button class="btn" data-act="funds">Editar saldos</button></div>`;
+}
+
 function viewHoy() {
   const c = compute(state, today()), s = state.settings, t = today();
-  if (!s.total) return `<section class="hero"><p class="big" style="font-size:34px;letter-spacing:-.01em;line-height:1.15">¿Con cuánta plata viajás?</p>
+  if (!s.ready) return `<section class="hero"><p class="big" style="font-size:34px;letter-spacing:-.01em;line-height:1.15">¿Con cuánta plata viajás?</p>
     <p>Podés cambiar todo después en Ajustes.</p>
     <form class="plain" data-form="setup">
       <div class="two"><label>Primer día<input type="date" name="start" value="${s.start}" required></label><label>Último día<input type="date" name="end" value="${s.end}" required></label></div>
-      <label>Total en USD<small>Sin contar lo que ya pagaste, como el vuelo</small><input name="total" inputmode="decimal" autocomplete="off" required></label>
+      <p>Poné lo que tenés <b>ahora</b>, cada moneda por separado.</p>${fundsFields(state.funds)}
       <label>Colchón en USD<small>Se aparta para imprevistos y no entra en el gasto diario</small><input name="buffer" inputmode="decimal" autocomplete="off" placeholder="0"></label>
       <label>Costo estimado por noche sin definir, en USD<small>Se reserva hasta que marques dónde dormís</small><input name="nightEstimate" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.nightEstimate))}"></label>
       <p class="err"></p><button class="btn">Calcular mi gasto diario</button>
@@ -104,25 +114,26 @@ function viewHoy() {
   return `<section class="hero${over ? ' over' : ''}">${hero}</section>${notices(c)}
     <h2>${c.phase === 'after' ? 'Plata que quedó' : 'Plata que tenés'}</h2><p class="total ${c.cash < 0 ? 'bad' : ''}">${usd(c.cash)}</p>
     ${c.phase === 'during' && Math.abs(c.pace) >= 1 ? `<p class="soft">${c.pace > 0 ? `Venís gastando ${usd(c.pace)} menos de lo planeado.` : `Venís gastando ${usd(-c.pace)} más de lo planeado.`}</p>` : ''}
-    ${c.counted ? `<ul class="pots"><li class="row"><span>Billetera virtual</span><span class="${c.wallet < -.5 ? 'bad' : ''}">${usd(c.wallet)}</span></li><li class="row"><span>Efectivo${c.notes < -.5 ? '<small>No puede ser negativo: contalo de nuevo</small>' : ''}</span><span class="${c.notes < -.5 ? 'bad' : ''}">${usd(c.notes)}</span></li></ul>
-      <div class="btns"><button class="btn" data-act="transfer">Mover plata</button><button class="btn" data-act="count">Contar efectivo</button></div>`
-    : `<div class="note"><p>¿Llevás billetes? Contalos una vez y la app separa efectivo de billetera virtual.</p><button class="btn" data-act="count">Contar efectivo</button></div>`}
+    ${potsTable(c)}
     <h2>Para qué está</h2><div class="stack" aria-hidden="true">${parts.filter(p => p[1] > 0).map(p => `<i style="flex:${p[1] / sum};background:${p[2]}"></i>`).join('')}</div>
     <ul>${parts.map(p => `<li class="row"><span class="key" style="--k:${p[2]}">${p[0]}</span>${usd(p[1])}</li>`).join('')}</ul>
     ${c.phase === 'during' ? `<h2>Gastos de hoy</h2>${list.length ? `<ul>${list.map(expenseRow).join('')}</ul>` : '<p class="soft">Todavía no cargaste nada. Tocá el + para anotar el primero.</p>'}` : ''}`;
 }
 
-const transferRow = m => `<li><button class="row" data-act="transfer" data-id="${esc(m.id)}"><span><b>${DIRS[m.dir]}</b><small>No cuenta como gasto</small></span><span class="num soft">${esc(money(m.amount, m.cur))}</span></button></li>`;
+const transferRow = m => `<li><button class="row" data-act="transfer" data-id="${esc(m.id)}"><span><b>${m.a.cur !== m.b.cur ? 'Cambio de moneda' : m.b.place === 'efectivo' ? 'Saqué efectivo' : 'Cargué la billetera'}</b><small>${PLACE[m.a.place]}${m.a.place === m.b.place ? '' : ' a ' + PLACE[m.b.place].toLowerCase()}</small></span><span class="num soft">−${esc(money(+m.a.amount.toFixed(2), m.a.cur))}<small>+${esc(money(+m.b.amount.toFixed(2), m.b.cur))}</small></span></button></li>`;
+const sumOf = (l, f) => +l.reduce((a, e) => a + f(e), 0).toFixed(2);
+const daySum = l => !l.length ? '' : state.settings.split
+  ? CUR.filter(k => l.some(e => e.cur === k)).map(k => `<span>${money(sumOf(l.filter(e => e.cur === k), e => e.amount), k)}</span>`).join('') : money(sumOf(l, spentIn), disp());
 function viewGastos() {
   const days = {}, moves = {}, shows = e => payFilter === 'todos' || e.pay === payFilter;
   for (const e of state.expenses) if (shows(e)) (days[e.date] ??= []).push(e);
   for (const m of state.transfers) { days[m.date] ??= []; (moves[m.date] ??= []).push(m); }
   const keys = Object.keys(days).sort().reverse(), any = state.expenses.length || state.transfers.length;
-  return `<div class="top"><h1>Gastos</h1>${any ? picker() : ''}</div>${any ? chips('payFilter', { todos: 'Todos', efectivo: 'Efectivo', tarjeta: 'Billetera' }, payFilter) : ''}${keys.length ? keys.map(d => `<h2 style="display:flex;justify-content:space-between;gap:12px"><span>${esc(long(d))}</span><span class="num">${money(+days[d].reduce((a, e) => a + spentIn(e), 0).toFixed(2), disp())}</span></h2><ul>${days[d].slice().reverse().map(expenseRow).join('')}${(moves[d] || []).map(transferRow).join('')}</ul>`).join('')
+  return `<div class="top"><h1>Gastos</h1>${any ? picker(true) : ''}</div>${any ? chips('payFilter', { todos: 'Todos', efectivo: 'Efectivo', tarjeta: 'Billetera' }, payFilter) : ''}${keys.length ? keys.map(d => `<h2 style="display:flex;justify-content:space-between;gap:12px"><span>${esc(long(d))}</span><span class="num daysum">${daySum(days[d])}</span></h2><ul>${days[d].slice().reverse().map(expenseRow).join('')}${(moves[d] || []).map(transferRow).join('')}</ul>`).join('')
     : any ? '<p class="soft" style="margin-top:20px">No hay gastos con este medio de pago.</p>' : '<p>Acá vas a ver todo lo que gastes, día por día.</p><div class="btns"><button class="btn main" data-act="new-expense">Cargar gasto</button></div>'}`;
 }
 
-const sameNight = (a, b) => ['type', 'city', 'amount', 'cur', 'status', 'rate', 'pay'].every(k => (a[k] ?? '') === (b[k] ?? ''));
+const sameNight = (a, b) => ['type', 'city', 'amount', 'cur', 'status', 'rate', 'pay', 'from', 'debit'].every(k => (a[k] ?? '') === (b[k] ?? ''));
 function viewNoches() {
   const s = state.settings, c = compute(state, today()), nights = range(s.start, addDays(s.end, -1));
   const lead = (new Date(s.start + 'T00:00:00Z').getUTCDay() + 6) % 7;
@@ -146,12 +157,11 @@ function viewNoches() {
 
 function viewAjustes() {
   const s = state.settings;
-  return `<h1>Ajustes</h1><form class="plain" data-form="settings">
-    <label>Plata para el viaje, en USD<small>Sin contar lo que ya pagaste antes</small><input name="total" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.total))}"></label>
+  return `<h1>Ajustes</h1><p style="margin-bottom:26px"><button class="btn main" data-act="funds">Editar mis saldos</button></p><form class="plain" data-form="settings">
     <div class="two"><label>Colchón, en USD<input name="buffer" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.buffer))}"></label>
     <label>Noche sin definir<input name="nightEstimate" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.nightEstimate))}"></label></div>
     <div class="two"><label>Primer día<input type="date" name="start" value="${s.start}" required></label><label>Último día<input type="date" name="end" value="${s.end}" required></label></div>
-    <fieldset><legend>Cuántos USD vale cada moneda</legend><div class="two" style="grid-template-columns:repeat(3,minmax(0,1fr))">${['EUR', 'GBP', 'CHF'].map(k => `<label>${k}<input name="r${k}" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.rates[k]))}"></label>`).join('')}</div>
+    <fieldset><legend>Cuántos USD vale cada moneda, para sumar todo</legend><div class="two" style="grid-template-columns:repeat(3,minmax(0,1fr))">${['EUR', 'GBP', 'CHF'].map(k => `<label>${k}<input name="r${k}" inputmode="decimal" autocomplete="off" value="${esc(inputNum(s.rates[k]))}"></label>`).join('')}</div>
     <p class="soft" style="margin-top:8px">${s.ratesManual ? 'Las cargaste vos' : `Banco Central Europeo, ${short(s.ratesDate)}`}. Tu tarjeta puede cobrar otra. Los gastos ya cargados no cambian.</p></fieldset>
     <p class="err"></p><div class="btns" style="margin:0"><button class="btn main">Guardar ajustes</button>${PREVIEW ? '' : '<button class="btn" type="button" data-act="rates">Actualizar cotización</button>'}</div></form>
     <h2>Copia de seguridad</h2>
@@ -185,46 +195,94 @@ function openExpense(id) {
   sheet(id ? 'Editar gasto' : 'Nuevo gasto', 'expense', `${amountField(e.amount)}
     <fieldset><legend>Moneda</legend>${chips('cur', CURS, e.cur)}</fieldset>
     <fieldset><legend>Categoría</legend>${chips('cat', CATS, e.cat)}</fieldset>
-    <fieldset><legend>Medio de pago</legend>${chips('pay', PAYS, e.pay)}</fieldset>
+    ${payFields(e, 'Medio de pago')}
     <div class="two"><label>Fecha<input type="date" name="date" value="${e.date}"></label><label>Nota<input name="note" maxlength="80" autocomplete="off" placeholder="Opcional" value="${esc(e.note)}"></label></div>
     ${id ? `<button class="btn del" type="button" data-act="del-expense" data-id="${esc(id)}">Borrar gasto</button>` : ''}`, { id: id || '' });
-  if (!id) $('#sheet [name=amount]').focus();
+  syncSource(); if (!id) $('#sheet [name=amount]').focus();
 }
 function openNight(d, to) {
   const n = nightOf(state, d), last = addDays(state.settings.end, -1), lim = `min="${state.settings.start}" max="${last}"`;
-  sheet('Dónde dormís', 'night', `<div class="two"><label>Primera noche<input type="date" name="from" ${lim} value="${d}"></label><label>Última noche<input type="date" name="to" ${lim} value="${to || d}"></label></div>
+  sheet('Dónde dormís', 'night', `<div class="two"><label>Primera noche<input type="date" name="since" ${lim} value="${d}"></label><label>Última noche<input type="date" name="to" ${lim} value="${to || d}"></label></div>
     <fieldset><legend>Hospedaje</legend>${chips('type', { free: 'Gratis', paid: 'Pago', transit: 'En viaje', tbd: 'Sin definir' }, n.type === 'tbd' ? 'free' : n.type)}</fieldset>
     <label>Ciudad<input name="city" maxlength="40" autocomplete="off" value="${esc(n.city)}"></label>
-    <div id="pay" style="display:grid;gap:20px">${amountField(n.amount).replace('Monto', 'Precio por noche')}<fieldset><legend>Moneda</legend>${chips('cur', CURS, n.cur || 'EUR')}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, n.status || 'pending')}</fieldset>${paidWith(n.pay)}</div>`);
+    <div id="pay" style="display:grid;gap:20px">${amountField(n.amount).replace('Monto', 'Precio por noche')}<fieldset><legend>Moneda</legend>${chips('cur', CURS, n.cur || 'EUR')}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, n.status || 'pending')}</fieldset>${payFields(n, 'Con qué lo pagaste')}</div>`);
   togglePay();
 }
-const paidWith = v => `<fieldset id="paid-with"><legend>Con qué lo pagaste</legend>${chips('pay', PAYS, v || 'tarjeta')}</fieldset>`;
+const PLACE = { tarjeta: 'Billetera virtual', efectivo: 'Efectivo' };
+const side = (k, m) => `<fieldset><legend>${k === 'a' ? 'Sale de' : 'Entra en'}</legend>${chips(k + 'place', PLACE, m.place)}${chips(k + 'cur', CURS, m.cur)}</fieldset>`;
 function openTransfer(id) {
-  const m = state.transfers.find(x => x.id === id) || { dir: 'toCash', cur: state.settings.lastCur, date: today() };
-  sheet(id ? 'Editar movimiento' : 'Mover plata', 'transfer', `<fieldset><legend>Qué hiciste</legend>${chips('dir', DIRS, m.dir)}</fieldset>${amountField(m.amount)}
-    <fieldset><legend>Moneda</legend>${chips('cur', CURS, m.cur)}</fieldset>
-    ${id ? '' : '<label>Comisión<small>En la misma moneda. Se anota como gasto de la billetera</small><input name="fee" inputmode="decimal" autocomplete="off" placeholder="Opcional"></label>'}
+  const m = state.transfers.find(x => x.id === id) || { a: { place: 'tarjeta', cur: 'USD' }, b: { place: 'efectivo', cur: 'EUR' }, date: today() };
+  sheet(id ? 'Editar movimiento' : 'Mover o cambiar', 'transfer', `${side('a', m.a)}
+    ${amountField(m.a.amount).replace('Monto', 'Cuánto salió')}${side('b', m.b)}
+    <label>Cuánto entró<small>Lo que recibiste de verdad, así queda tu cotización</small><input name="got" inputmode="decimal" autocomplete="off" value="${esc(inputNum(m.b.amount))}"></label>
+    ${id ? '' : '<label>Comisión<small>En la moneda que salió. Se anota como gasto</small><input name="fee" inputmode="decimal" autocomplete="off" placeholder="Opcional"></label>'}
     <label>Fecha<input type="date" name="date" value="${m.date}"></label>
     ${id ? `<button class="btn del" type="button" data-act="del-transfer" data-id="${esc(id)}">Borrar movimiento</button>` : ''}`, { id: id || '' });
+  syncGot();
 }
-function openCount() {
-  sheet('Contar efectivo', 'count', `<p>Anotá los billetes y monedas que tenés ahora. Lo que falte para llegar a tu plata total se toma como billetera virtual.</p><p class="soft">Si te falta cargar algún gasto en efectivo, cargalo antes.</p>
-    <div class="two">${Object.keys(CURS).map(k => `<label>${k}<input name="c${k}" inputmode="decimal" autocomplete="off" placeholder="0"></label>`).join('')}</div>`);
+const checked = n => $(`#sheet [name=${n}]:checked`)?.value;
+function syncGot() { // Misma moneda: entra lo mismo que sale. Distinta: se sugiere según la cotización de referencia.
+  const g = $('#sheet [name=got]'); if (!g) return;
+  const x = parseAmount($('#sheet [name=amount]').value), r = state.settings.rates;
+  g.placeholder = x > 0 ? (checked('acur') === checked('bcur') ? n2(x) : 'Aprox. ' + n2(+(x * r[checked('acur')] / r[checked('bcur')]).toFixed(2))) : '';
+}
+const fundsFields = b => PLACES.map(p => `<fieldset><legend>${PLACE[p]}</legend><div class="two" style="margin-top:8px">${CUR.map(k => `<label>${k}<input name="f_${p}_${k}" inputmode="decimal" autocomplete="off" placeholder="0" value="${esc(inputNum(+b[p][k].toFixed(2)))}"></label>`).join('')}</div></fieldset>`).join('');
+// Lee los saldos del formulario; devuelve el nombre del campo si alguno no es un número. Se admite negativo (descubierto).
+function readFunds(v) {
+  const o = zeroFunds();
+  for (const p of PLACES) for (const k of CUR) { const n = `f_${p}_${k}`, t = v[n].trim(), neg = /^[-−]/.test(t), x = t ? parseAmount(t.replace(/^[-−]/, '')) : 0; if (Number.isNaN(x)) return n; o[p][k] = neg ? -x : x; }
+  return o;
+}
+function openFunds() {
+  sheet('Mis saldos', 'funds', `<p>Poné lo que tenés <b>ahora</b> en cada lugar y moneda. Usalo para empezar, para sumar plata o si algo no coincide.</p><p class="soft">Si te falta cargar algún gasto, cargalo antes.</p>${fundsFields(balances(state))}`);
+}
+
+/* Con qué se pagó: lugar, saldo del que sale y, si es otra moneda, cuánto descontaron. */
+let source = null; // {from, old}: `from` queda fijo cuando la persona lo elige
+function payFields(o, title) {
+  source = { from: o.id || o.status === 'paid' ? o.from || o.cur : null, old: o };
+  return `<div id="paid-with" style="display:grid;gap:20px"><fieldset><legend>${title}</legend>${chips('pay', PAYS, o.pay || 'tarjeta')}</fieldset>
+    <fieldset id="from"></fieldset><label id="debit"><span></span><small>Miralo en tu billetera. Si lo dejás vacío, se estima</small><input name="debit" inputmode="decimal" autocomplete="off" value="${o.debit && !o.auto ? esc(inputNum(+o.debit.toFixed(2))) : ''}"></label></div>`;
+}
+function estimate(amt, cur, from) {
+  const o = source?.old, r = state.settings.rates;
+  return o?.debit && o.cur === cur && o.from === from && o.amount ? amt * o.debit / o.amount : amt * r[cur] / r[from];
+}
+function syncSource() {
+  const box = $('#from'); if (!box) return;
+  const pay = checked('pay'), cur = checked('cur'), r = state.settings.rates, pot = balances(state)[pay];
+  const has = CUR.filter(k => pot[k] > .005);
+  const from = source.from || (pot[cur] > .005 || !has.length ? cur : has.reduce((a, k) => pot[k] * r[k] > pot[a] * r[a] ? k : a));
+  const opts = CUR.filter(k => k === cur || k === from || has.includes(k));
+  box.innerHTML = `<legend>Sale de tu saldo en</legend>${chips('from', Object.fromEntries(opts.map(k => [k, `${CURS[k]}<small>${n0(pot[k])}</small>`])), from)}`;
+  box.hidden = opts.length < 2; syncDebit();
+}
+function syncDebit() {
+  const l = $('#debit'); if (!l) return;
+  const cur = checked('cur'), from = checked('from'), x = parseAmount($('#sheet [name=amount]').value);
+  l.hidden = from === cur; l.querySelector('span').textContent = `Cuánto te descontaron, en ${from}`;
+  l.querySelector('input').placeholder = x > 0 ? 'Aprox. ' + n2(+estimate(x, cur, from).toFixed(2)) : '';
+}
+// Devuelve {pay, from?, debit?, auto?, rate}, o null si lo descontado no es un número. `rate` sale de lo que se pagó de verdad.
+function paidFrom(v, amt, old) {
+  const r = state.settings.rates, from = v.from || v.cur;
+  if (from === v.cur) return { pay: v.pay, rate: old?.cur === v.cur && old.rate && !old.debit ? old.rate : r[v.cur] };
+  const auto = !v.debit.trim(), debit = auto ? estimate(amt, v.cur, from) : parseAmount(v.debit);
+  if (!(debit > 0)) return null;
+  const same = old?.debit && old.cur === v.cur && old.from === from && auto;
+  return { pay: v.pay, from, debit, ...(auto ? { auto } : {}), rate: same && old.rate ? old.rate : debit * r[from] / amt };
 }
 const togglePay = () => {
-  const w = $('#paid-with'); if (w) w.style.display = $('#sheet [name=status]:checked')?.value === 'paid' ? '' : 'none';
+  const w = $('#paid-with'); if (w) if ($('#sheet [name=status]')) w.style.display = checked('status') === 'paid' ? 'grid' : 'none'; syncSource();
   const p = $('#pay'); if (p) p.style.display = $('#sheet [name=type]:checked')?.value === 'paid' ? 'grid' : 'none'; };
 function openBooking(id) {
   const b = state.bookings.find(x => x.id === id) || { cur: 'EUR', status: 'pending', date: today() < state.settings.start ? state.settings.start : today() };
   sheet(id ? 'Editar reserva' : 'Nueva reserva', 'booking', `<label>Qué es<input name="name" maxlength="60" autocomplete="off" placeholder="Tren, vuelo, excursión" value="${esc(b.name)}"></label>${amountField(b.amount)}
-    <fieldset><legend>Moneda</legend>${chips('cur', CURS, b.cur)}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, b.status)}</fieldset>${paidWith(b.pay)}
+    <fieldset><legend>Moneda</legend>${chips('cur', CURS, b.cur)}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, b.status)}</fieldset>${payFields(b, 'Con qué lo pagaste')}
     <label>Fecha<input type="date" name="date" value="${b.date}"></label>
     ${id ? `<button class="btn del" type="button" data-act="del-booking" data-id="${esc(id)}">Borrar reserva</button>` : ''}`, { id: id || '' });
   togglePay();
 }
-// Al marcar "pagado" se congela la cotización; si nada cambió, se conserva la que tenía.
-const freeze = (o, old) => { if (o.status === 'paid') o.rate = old?.status === 'paid' && old.cur === o.cur && old.rate ? old.rate : state.settings.rates[o.cur]; return o; };
-
 document.addEventListener('submit', ev => {
   const f = ev.target.closest('[data-form]'); if (!f) return; ev.preventDefault();
   const v = Object.fromEntries(new FormData(f)), kind = f.dataset.form, s = state.settings;
@@ -236,45 +294,50 @@ document.addEventListener('submit', ev => {
     if (!(amt > 0)) return fail('Escribí un monto mayor que cero.', 'amount');
     if (!v.date) return fail('Elegí una fecha.', 'date');
     const old = state.expenses.find(x => x.id === f.dataset.id);
-    const e = { ...old, id: old?.id || uid(), date: v.date, amount: amt, cur: v.cur, rate: old?.cur === v.cur ? old.rate : s.rates[v.cur], cat: v.cat, pay: v.pay, note: v.note.trim() };
+    const w = paidFrom(v, amt, old); if (!w) return fail('Escribí un monto válido o dejalo vacío.', 'debit');
+    const e = { id: old?.id || uid(), date: v.date, amount: amt, cur: v.cur, cat: v.cat, note: v.note.trim(), ...(old?.owed ? { owed: old.owed, settled: old.settled } : {}), ...w };
     if (old) state.expenses[state.expenses.indexOf(old)] = e; else { state.expenses.push(e); Object.assign(s, { lastCur: v.cur, lastPay: v.pay, lastCat: v.cat }); }
     $('#sheet').close(); commit(); toast(`Gasto guardado: ${money(amt, v.cur)}`);
   } else if (kind === 'night') {
     const last = addDays(s.end, -1);
-    if (!v.from || !v.to || v.from > v.to) return fail('La última noche tiene que ser igual o posterior a la primera.', 'to');
-    if (v.from < s.start || v.to > last) return fail(`Elegí noches entre el ${short(s.start)} y el ${short(last)}.`, 'from');
+    if (!v.since || !v.to || v.since > v.to) return fail('La última noche tiene que ser igual o posterior a la primera.', 'to');
+    if (v.since < s.start || v.to > last) return fail(`Elegí noches entre el ${short(s.start)} y el ${short(last)}.`, 'since');
     if (v.type === 'paid' && !(amt > 0)) return fail('Escribí el precio por noche.', 'amount');
-    for (const d of range(v.from, v.to)) {
+    const pays = v.type === 'paid' && v.status === 'paid', w = pays ? paidFrom(v, amt, source.old) : {};
+    if (!w) return fail('Escribí un monto válido o dejalo vacío.', 'debit');
+    for (const d of range(v.since, v.to)) {
       const n = { type: v.type, city: v.city.trim() };
-      state.nights[d] = v.type === 'paid' ? freeze({ ...n, amount: amt, cur: v.cur, status: v.status, ...(v.status === 'paid' ? { pay: v.pay } : {}) }, state.nights[d]) : n;
+      state.nights[d] = v.type === 'paid' ? { ...n, amount: amt, cur: v.cur, status: v.status, ...w } : n;
     }
     $('#sheet').close(); commit(); toast('Noches guardadas');
   } else if (kind === 'booking') {
     if (!v.name.trim()) return fail('Escribí qué es.', 'name');
     if (!(amt > 0)) return fail('Escribí un monto mayor que cero.', 'amount');
     if (!v.date) return fail('Elegí una fecha.', 'date');
-    const old = state.bookings.find(x => x.id === f.dataset.id);
-    const b = freeze({ id: old?.id || uid(), name: v.name.trim(), date: v.date, amount: amt, cur: v.cur, status: v.status, ...(v.status === 'paid' ? { pay: v.pay } : {}) }, old);
+    const old = state.bookings.find(x => x.id === f.dataset.id), w = v.status === 'paid' ? paidFrom(v, amt, old) : {};
+    if (!w) return fail('Escribí un monto válido o dejalo vacío.', 'debit');
+    const b = { id: old?.id || uid(), name: v.name.trim(), date: v.date, amount: amt, cur: v.cur, status: v.status, ...w };
     if (old) state.bookings[state.bookings.indexOf(old)] = b; else state.bookings.push(b);
     $('#sheet').close(); commit(); toast('Reserva guardada');
   } else if (kind === 'transfer') {
-    const fee = v.fee?.trim() ? parseAmount(v.fee) : 0;
-    if (!(amt > 0)) return fail('Escribí un monto mayor que cero.', 'amount');
+    const fee = v.fee?.trim() ? parseAmount(v.fee) : 0, est = v.acur === v.bcur ? amt : amt * s.rates[v.acur] / s.rates[v.bcur], got = v.got.trim() ? parseAmount(v.got) : est;
+    if (v.aplace === v.bplace && v.acur === v.bcur) return fail('Elegí un destino distinto del origen.');
+    if (!(amt > 0)) return fail('Escribí cuánto salió.', 'amount');
+    if (!(got > 0)) return fail('Escribí un número válido.', 'got');
     if (Number.isNaN(fee)) return fail('Escribí un número válido o dejá la comisión vacía.', 'fee');
     if (!v.date) return fail('Elegí una fecha.', 'date');
-    const old = state.transfers.find(x => x.id === f.dataset.id), rate = old?.cur === v.cur ? old.rate : s.rates[v.cur];
-    const m = { id: old?.id || uid(), date: v.date, amount: amt, cur: v.cur, rate, dir: v.dir };
+    const old = state.transfers.find(x => x.id === f.dataset.id);
+    const m = { id: old?.id || uid(), date: v.date, a: { place: v.aplace, cur: v.acur, amount: amt }, b: { place: v.bplace, cur: v.bcur, amount: got } };
     if (old) state.transfers[state.transfers.indexOf(old)] = m; else state.transfers.push(m);
-    if (fee > 0) state.expenses.push({ id: uid(), date: v.date, amount: fee, cur: v.cur, rate, cat: 'otros', pay: 'tarjeta', note: 'Comisión' });
+    if (fee > 0) state.expenses.push({ id: uid(), date: v.date, amount: fee, cur: v.acur, rate: s.rates[v.acur], cat: 'otros', pay: v.aplace, note: 'Comisión' });
     $('#sheet').close(); commit(); toast('Movimiento guardado');
-  } else if (kind === 'count') {
-    let sum = 0;
-    for (const k of Object.keys(CURS)) { const t = v['c' + k].trim(), x = t ? parseAmount(t) : 0; if (Number.isNaN(x)) return fail('Escribí un número válido.', 'c' + k); sum += x * s.rates[k]; }
-    s.cashStart = (s.cashStart ?? 0) + sum - compute(state, today()).notes;
-    $('#sheet').close(); commit(); toast('Efectivo actualizado');
+  } else if (kind === 'funds') {
+    const want = readFunds(v); if (typeof want === 'string') return fail('Escribí un número válido.', want);
+    const now = balances(state);
+    for (const p of PLACES) for (const k of CUR) if (want[p][k] !== +now[p][k].toFixed(2)) state.funds[p][k] += want[p][k] - now[p][k];
+    $('#sheet').close(); commit(); toast('Saldos actualizados');
   } else {
-    const o = { total: parseAmount(v.total), buffer: v.buffer.trim() ? parseAmount(v.buffer) : 0, nightEstimate: v.nightEstimate.trim() ? parseAmount(v.nightEstimate) : 0 };
-    if (!(o.total > 0)) return fail('Escribí con cuánta plata viajás, en USD.', 'total');
+    const o = { buffer: v.buffer.trim() ? parseAmount(v.buffer) : 0, nightEstimate: v.nightEstimate.trim() ? parseAmount(v.nightEstimate) : 0 };
     for (const k of ['buffer', 'nightEstimate']) if (Number.isNaN(o[k])) return fail('Escribí un número válido.', k);
     if (!v.start || !v.end || v.start >= v.end) return fail('El último día tiene que ser posterior al primero.', 'end');
     if (addDays(v.start, 366) < v.end) return fail('El viaje puede durar hasta un año.', 'end');
@@ -285,10 +348,18 @@ document.addEventListener('submit', ev => {
       if (['EUR', 'GBP', 'CHF'].some(k => rates[k] !== s.rates[k])) s.ratesManual = true;
       Object.assign(o, { rates });
     }
+    if (kind === 'setup') {
+      const w = readFunds(v); if (typeof w === 'string') return fail('Escribí un número válido.', w);
+      if (!PLACES.some(p => CUR.some(k => w[p][k] > 0))) return fail('Escribí cuánta plata tenés en al menos una moneda.', 'f_tarjeta_USD');
+      const now = balances(state); for (const p of PLACES) for (const k of CUR) state.funds[p][k] += w[p][k] - now[p][k];
+      s.ready = true;
+    }
     Object.assign(s, o); if (kind === 'setup') navigator.storage?.persist?.().catch(() => {});
     commit(); toast(kind === 'setup' ? 'Listo. Ahora marcá dónde dormís en Noches.' : 'Ajustes guardados'); scrollTo(0, 0);
   }
 });
+
+document.addEventListener('input', ev => { if (ev.target.name === 'amount') { syncDebit(); syncGot(); } });
 
 /* ---------- Copias y cotización ---------- */
 async function exportCopy() {
@@ -304,10 +375,10 @@ async function exportCopy() {
 }
 $('#file').addEventListener('change', async ev => {
   const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
-  let x; try { x = JSON.parse(await f.text()); } catch {}
-  if (validate(x)) x.transfers ??= []; else return toast('Ese archivo no es una copia de esta app.');
+  let x; try { x = upgrade(JSON.parse(await f.text())); } catch {}
+  if (!x) return toast('Ese archivo no es una copia de esta app.');
   const go = () => { const prev = state; state = x; storageError = ''; view = 'hoy'; commit(); toast('Copia importada', 'Deshacer', () => { state = prev; commit(); }); };
-  if (!state.settings.total && !state.expenses.length) return go();
+  if (!state.settings.ready && !state.expenses.length) return go();
   ask('¿Reemplazar los datos?', `La copia tiene ${plural(x.expenses.length, 'gasto', 'gastos')}. Reemplaza los ${state.expenses.length} que hay ahora en el celular.`, 'Reemplazar', go);
 });
 async function fetchRates(manual) {
@@ -337,7 +408,7 @@ document.addEventListener('click', ev => {
   ({
     'new-expense': () => openExpense(), 'edit-expense': () => openExpense(id), 'del-expense': () => remove('expenses', id, 'Gasto borrado'),
     night: () => openNight(d, to), booking: () => openBooking(id), 'del-booking': () => remove('bookings', id, 'Reserva borrada'),
-    transfer: () => openTransfer(id), count: openCount, 'del-transfer': () => remove('transfers', id, 'Movimiento borrado'),
+    transfer: () => openTransfer(id), funds: openFunds, 'del-transfer': () => remove('transfers', id, 'Movimiento borrado'),
     close: () => $('#sheet').close(), export: exportCopy, import: () => $('#file').click(), rates: () => fetchRates(true),
     toast: () => { $('#toast').className = ''; undo?.(); undo = null; },
     update: () => updateReady?.postMessage('skip'),
@@ -345,10 +416,13 @@ document.addEventListener('click', ev => {
   })[act]?.();
 });
 document.addEventListener('change', ev => {
-  if (ev.target.id === 'disp') { state.settings.display = ev.target.value; commit(); $('#disp')?.focus({ preventScroll: true }); }
+  if (ev.target.id === 'disp') { const x = ev.target.value; if (x === 'sep') state.settings.split = true; else { state.settings.display = x; if (view === 'gastos') state.settings.split = false; } commit(); $('#disp')?.focus({ preventScroll: true }); }
   if (ev.target.name === 'payFilter') { payFilter = ev.target.value; render(); $('[name=payFilter]:checked')?.focus({ preventScroll: true }); }
   if (['type', 'status'].includes(ev.target.name)) togglePay();
-  if (ev.target.name === 'from') { const t = $('#sheet [name=to]'); if (t.value < ev.target.value) t.value = ev.target.value; }
+  if (['pay', 'cur'].includes(ev.target.name) && source) { source.from = null; syncSource(); }
+  if (ev.target.name === 'from') { source.from = ev.target.value; syncDebit(); }
+  if (['acur', 'bcur'].includes(ev.target.name)) syncGot();
+  if (ev.target.name === 'since') { const t = $('#sheet [name=to]'); if (t.value < ev.target.value) t.value = ev.target.value; }
   if (ev.target.id === 'sim' && ev.target.value) { simDate = ev.target.value; render(); }
 });
 // Al volver a la app puede haber cambiado el día.
