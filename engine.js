@@ -16,6 +16,7 @@ export const emptyState = () => ({
   },
   nights: {},    // fecha -> {type: free|paid|transit|tbd, city, amount, cur, rate?, status: pending|paid|pre}
   bookings: [],  // {id, name, date, amount, cur, rate?, status}
+  transfers: [], // {id, date, amount, cur, rate, dir: toCash|toWallet}: mueve plata, no la gasta
   expenses: [],  // {id, date, amount, cur, rate, cat, pay, note, owed?, settled?}
 });
 
@@ -54,19 +55,21 @@ export function cityOn(state, date) {
 
 export function compute(state, today) {
   const s = state.settings, days = range(s.start, s.end), nights = days.slice(0, -1);
+  let notesOut = 0; // lo pagado con billetes, en USD
+  const byCash = (x, v) => { if (x.pay === 'efectivo') notesOut += v; };
   let lodgingPaid = 0, lodgingPending = 0, tbd = 0, unconfirmed = 0;
   const count = { free: 0, paid: 0, transit: 0, tbd: 0 };
   for (const d of nights) {
     const n = nightOf(state, d), c = nightCost(state, n);
     count[n.type]++;
     if (n.type === 'tbd') tbd += c;
-    if (n.type === 'paid' && n.status === 'paid') lodgingPaid += c; else lodgingPending += c;
+    if (n.type === 'paid' && n.status === 'paid') { lodgingPaid += c; byCash(n, c); } else lodgingPending += c;
     if (d < today && (n.type === 'tbd' || (n.type === 'paid' && n.status === 'pending'))) unconfirmed++;
   }
   let bookPaid = 0, bookPending = 0;
   for (const b of state.bookings) {
     if (b.status === 'pre') continue;
-    if (b.status === 'paid') bookPaid += usd(b, s.rates); else bookPending += usd(b, s.rates);
+    if (b.status === 'paid') { bookPaid += usd(b, s.rates); byCash(b, usd(b, s.rates)); } else bookPending += usd(b, s.rates);
   }
   // Presupuesto diario: solo mi parte. Caja: también lo que me deben y no devolvieron.
   let before = 0, spentToday = 0, owed = 0, spent = 0;
@@ -74,6 +77,7 @@ export function compute(state, today) {
     const debt = Math.min(e.owed || 0, e.amount) * e.rate, mine = e.amount * e.rate - debt;
     spent += mine;
     if (!e.settled) owed += debt;
+    byCash(e, mine + (e.settled ? 0 : debt));
     if (e.date < today || e.date < s.start) before += mine;
     else if (e.date === today) spentToday += mine;
   }
@@ -92,7 +96,12 @@ export function compute(state, today) {
   const tomorrow = after.length ? (available - spentToday) * weight(after[0]) / wAfter : 0;
   const expected = phase === 'before' ? 0 : daily * (wAll - wLeft) / wAll;
   const cash = s.total - lodgingPaid - bookPaid - spent - owed;
+  const moved = (state.transfers || []).reduce((a, x) => a + (x.dir === 'toCash' ? 1 : -1) * x.amount * x.rate, 0);
+  // `notes` = efectivo; el resto de la plata está en la billetera. Sin contar el efectivo todavía: null.
+  const counted = typeof s.cashStart === 'number';
+  const notes = (counted ? s.cashStart : 0) + moved - notesOut;
   return {
+    counted, notes, wallet: cash - notes,
     phase, daysTotal: days.length, daysLeft: left.length, dayNumber: days.length - left.length + 1,
     nights: nights.length, count, lodgingPaid, lodgingPending, tbdReserve: tbd, unconfirmed,
     bookPaid, bookPending, spent, spentToday, owed, cash, daily, available,
@@ -116,5 +125,9 @@ export function validate(x) {
       && (n.type !== 'paid' || (num(n.amount) && cur(n.cur) && status(n.status) && rate(n.rate))))
     && Array.isArray(x.bookings) && x.bookings.every(b => id(b?.id) && date(b.date) && num(b.amount) && cur(b.cur) && status(b.status) && rate(b.rate))
     && Array.isArray(x.expenses) && x.expenses.every(e => id(e?.id) && date(e.date) && num(e.amount) && cur(e.cur) && num(e.rate) && e.rate > 0);
-  return !!ok;
+  const pay = p => p === undefined || ['efectivo', 'tarjeta'].includes(p);
+  return !!ok && (s.cashStart == null || Number.isFinite(s.cashStart))
+    && [...Object.values(x.nights), ...x.bookings, ...x.expenses].every(o => pay(o.pay))
+    && (x.transfers === undefined || (Array.isArray(x.transfers) && x.transfers.every(m => id(m?.id) && date(m.date)
+      && num(m.amount) && cur(m.cur) && num(m.rate) && m.rate > 0 && ['toCash', 'toWallet'].includes(m.dir))));
 }

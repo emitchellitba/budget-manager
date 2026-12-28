@@ -3,7 +3,9 @@ import { emptyState, compute, addDays, range, localDate, parseAmount, validate, 
 const KEY = 'viaje.v1', PREVIEW = typeof sample === 'function';
 const CURS = { USD: 'USD', EUR: '€', GBP: '£', CHF: 'CHF' };
 const CATS = { comida: 'Comer afuera', super: 'Súper', transporte: 'Transporte', salidas: 'Salidas', entradas: 'Entradas', compras: 'Compras', otros: 'Otros' };
-const PAYS = { tarjeta: 'Tarjeta', efectivo: 'Efectivo' };
+// La clave `tarjeta` viene de la primera versión; se conserva para no migrar datos.
+const PAYS = { efectivo: 'Efectivo', tarjeta: 'Billetera virtual' };
+const DIRS = { toCash: 'Saqué efectivo', toWallet: 'Cargué la billetera' };
 const NTYPES = { free: 'Gratis', paid: 'Paga', transit: 'En viaje', tbd: 'Sin definir' };
 const STATUS = { pending: 'Falta pagar', paid: 'Ya lo pagué', pre: 'No sale de este presupuesto' };
 
@@ -12,7 +14,13 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const nf = d => new Intl.NumberFormat('es-AR', { minimumFractionDigits: d, maximumFractionDigits: d });
 const n0 = x => nf(0).format(Math.round(x) || 0), n2 = x => nf(Number.isInteger(x) ? 0 : 2).format(x);
-const usd = x => `<span class="num">${n0(x)} USD</span>`;
+// Todo se calcula en USD; `disp` es solo la moneda en la que se muestra.
+const disp = () => CURS[state.settings.display] ? state.settings.display : 'USD';
+const conv = x => x / state.settings.rates[disp()];
+const unit = () => CURS[disp()];
+const usd = x => `<span class="num">${disp() === 'GBP' ? `£ ${n0(conv(x))}` : `${n0(conv(x))} ${unit()}`}</span>`;
+const spentIn = e => e.cur === disp() ? e.amount : conv(e.amount * e.rate);
+const picker = () => `<label class="disp"><span>Ver en</span><select id="disp">${Object.keys(CURS).map(k => `<option value="${k}" ${k === disp() ? 'selected' : ''}>${k}</option>`).join('')}</select></label>`;
 const money = (x, c) => c === 'EUR' ? `${n2(x)} €` : c === 'GBP' ? `£ ${n2(x)}` : `${n2(x)} ${c}`;
 const inputNum = x => x ? String(x).replace('.', ',') : '';
 const fdate = (d, o) => new Intl.DateTimeFormat('es-AR', { timeZone: 'UTC', ...o }).format(new Date(d + 'T00:00:00Z'));
@@ -20,7 +28,7 @@ const long = d => { const s = fdate(d, { weekday: 'long', day: 'numeric', month:
 const short = d => fdate(d, { day: 'numeric', month: 'short' });
 const plural = (n, a, b) => `${n} ${n === 1 ? a : b}`;
 
-let state, view = 'hoy', simDate = null, storageError = '', updateReady = null, undo = null, toastTimer;
+let state, view = 'hoy', payFilter = 'todos', simDate = null, storageError = '', updateReady = null, undo = null, toastTimer;
 const today = () => simDate || localDate();
 
 /* ---------- Almacenamiento ---------- */
@@ -28,7 +36,7 @@ function load() {
   let raw = null;
   try { raw = localStorage.getItem(KEY); } catch { storageError = 'Este navegador no deja guardar datos. Lo que cargues se pierde al cerrar.'; }
   if (!raw) return PREVIEW ? sample() : emptyState();
-  try { const x = JSON.parse(raw); if (validate(x)) return x; } catch {}
+  try { const x = JSON.parse(raw); if (validate(x)) { x.transfers ??= []; return x; } } catch {}
   // Nunca pisar datos ilegibles: se apartan para poder recuperarlos.
   try { localStorage.setItem('viaje.danado.' + Date.now(), raw); } catch {}
   storageError = 'No se pudieron leer los datos guardados. Se apartó una copia; importá tu último respaldo desde Ajustes.';
@@ -51,7 +59,7 @@ function toast(msg, action, fn) {
 /* ---------- Pantallas ---------- */
 const expenseRow = e => `<li><button class="row" data-act="edit-expense" data-id="${esc(e.id)}">
   <span><b>${esc(e.note || CATS[e.cat] || 'Gasto')}</b><small>${esc(e.note ? (CATS[e.cat] || 'Gasto') + ', ' : '')}${esc((PAYS[e.pay] || '').toLowerCase())}</small></span>
-  <span class="num">${esc(money(e.amount, e.cur))}${e.cur !== 'USD' ? `<small>${n2(+(e.amount * e.rate).toFixed(2))} USD</small>` : ''}</span></button></li>`;
+  <span class="num">${esc(money(e.amount, e.cur))}${e.cur !== disp() ? `<small>${money(+spentIn(e).toFixed(2), disp())}</small>` : ''}</span></button></li>`;
 
 function notices(c) {
   const out = [], s = state.settings;
@@ -76,54 +84,60 @@ function viewHoy() {
       <p class="err"></p><button class="btn">Calcular mi gasto diario</button>
     </form><p style="margin-top:14px"><button class="btn" type="button" data-act="import">Importar una copia</button></p></section>${notices(c)}`;
 
-  const city = cityOn(state, t), lc = s.lastCur !== 'USD' ? s.lastCur : null;
+  const city = cityOn(state, t), lc = disp() !== 'USD' ? 'USD' : s.lastCur !== 'USD' ? s.lastCur : null;
   const inCur = x => lc ? ` (${money(Math.floor(x / s.rates[lc]), lc)})` : '';
   const over = c.leftToday < -.5, broke = c.perDay < 0;
   let hero;
-  if (c.phase === 'after') hero = `<p>El viaje terminó el ${short(s.end)}</p><p class="q">${c.freeMoney >= 0 ? 'Te sobraron' : 'Te pasaste por'}</p><p class="big">${n0(Math.abs(c.freeMoney))}<span>USD</span></p><p>Gastaste ${usd(c.spent)} en el día a día.</p>`;
-  else if (broke) hero = `<p>${esc(long(t))}${city ? ', ' + esc(city) : ''}</p><p class="q">Para llegar al final te faltan</p><p class="big">${n0(-(c.available - c.spentToday))}<span>USD</span></p><p>Lo reservado para noches, pasajes y colchón supera lo que queda. Bajá alguna reserva o usá parte del colchón.</p>`;
+  if (c.phase === 'after') hero = `<div class="top"><p>El viaje terminó el ${short(s.end)}</p>${picker()}</div><p class="q">${c.freeMoney >= 0 ? 'Te sobraron' : 'Te pasaste por'}</p><p class="big">${n0(Math.abs(conv(c.freeMoney)))}<span>${unit()}</span></p><p>Gastaste ${usd(c.spent)} en el día a día.</p>`;
+  else if (broke) hero = `<div class="top"><p>${esc(long(t))}${city ? ', ' + esc(city) : ''}</p>${picker()}</div><p class="q">Para llegar al final te faltan</p><p class="big">${n0(-conv(c.available - c.spentToday))}<span>${unit()}</span></p><p>Lo reservado para noches, pasajes y colchón supera lo que queda. Bajá alguna reserva o usá parte del colchón.</p>`;
   else if (c.phase === 'before') { const d = c.daysTotal, f = Math.round((Date.parse(s.start) - Date.parse(t)) / 864e5);
-    hero = `<p>${f === 1 ? 'Falta un día' : `Faltan ${f} días`} para salir</p><p class="q">Vas a poder gastar por día</p><p class="big">${n0(Math.floor(c.perDay))}<span>USD</span></p><p>Durante ${d} días, con noches y pasajes ya apartados${inCur(c.perDay)}.</p>`; }
-  else hero = `<p>${esc(long(t))}${city ? ', ' + esc(city) : ''}</p>
+    hero = `<div class="top"><p>${f === 1 ? 'Falta un día' : `Faltan ${f} días`} para salir</p>${picker()}</div><p class="q">Vas a poder gastar por día</p><p class="big">${n0(Math.floor(conv(c.perDay)))}<span>${unit()}</span></p><p>Durante ${d} días, con noches y pasajes ya apartados${inCur(c.perDay)}.</p>`; }
+  else hero = `<div class="top"><p>${esc(long(t))}${city ? ', ' + esc(city) : ''}</p>${picker()}</div>
     <p class="q">${over ? 'Hoy te pasaste por' : 'Te queda para hoy'}</p>
-    <p class="big">${n0(over ? Math.ceil(-c.leftToday) : Math.max(0, Math.floor(c.leftToday)))}<span>USD</span></p>
+    <p class="big">${n0(over ? Math.ceil(-conv(c.leftToday)) : Math.max(0, Math.floor(conv(c.leftToday))))}<span>${unit()}</span></p>
     <div class="meter"><i style="width:${Math.min(100, c.perDay ? c.spentToday / c.perDay * 100 : 100)}%"></i></div>
-    <p>Gastaste ${usd(c.spentToday)} de ${usd(c.perDay)}${inCur(c.perDay)}.${c.daysLeft > 1 ? (c.tomorrow >= 0 ? ` Si frenás acá, mañana tenés ${usd(Math.floor(c.tomorrow))}.` : ' Ya no queda plata para mañana.') : ' Es el último día.'}</p>`;
+    <p>Gastaste ${usd(c.spentToday)} de ${usd(c.perDay)}${inCur(c.perDay)}.${c.daysLeft > 1 ? (c.tomorrow >= 0 ? ` Si frenás acá, mañana tenés ${usd(c.tomorrow)}.` : ' Ya no queda plata para mañana.') : ' Es el último día.'}</p>`;
 
   const parts = [['Para el día a día', Math.max(0, c.available - c.spentToday), 'var(--accent)'], ['Noches por pagar', c.lodgingPending, 'var(--deep)'], ['Pasajes y reservas por pagar', c.bookPending, 'var(--mid)'], ['Colchón', s.buffer, 'var(--line)']];
   const sum = parts.reduce((a, p) => a + p[1], 0) || 1;
   const list = state.expenses.filter(e => e.date === t).reverse();
   return `<section class="hero${over ? ' over' : ''}">${hero}</section>${notices(c)}
-    <h2>${c.phase === 'after' ? 'Plata que quedó' : 'Plata que tenés'}</h2><p class="total ${c.cash < 0 ? 'bad' : ''}">${n0(c.cash)} USD</p>
+    <h2>${c.phase === 'after' ? 'Plata que quedó' : 'Plata que tenés'}</h2><p class="total ${c.cash < 0 ? 'bad' : ''}">${usd(c.cash)}</p>
     ${c.phase === 'during' && Math.abs(c.pace) >= 1 ? `<p class="soft">${c.pace > 0 ? `Venís gastando ${usd(c.pace)} menos de lo planeado.` : `Venís gastando ${usd(-c.pace)} más de lo planeado.`}</p>` : ''}
-    <div class="stack" aria-hidden="true">${parts.filter(p => p[1] > 0).map(p => `<i style="flex:${p[1] / sum};background:${p[2]}"></i>`).join('')}</div>
+    ${c.counted ? `<ul class="pots"><li class="row"><span>Billetera virtual</span><span class="${c.wallet < -.5 ? 'bad' : ''}">${usd(c.wallet)}</span></li><li class="row"><span>Efectivo${c.notes < -.5 ? '<small>No puede ser negativo: contalo de nuevo</small>' : ''}</span><span class="${c.notes < -.5 ? 'bad' : ''}">${usd(c.notes)}</span></li></ul>
+      <div class="btns"><button class="btn" data-act="transfer">Mover plata</button><button class="btn" data-act="count">Contar efectivo</button></div>`
+    : `<div class="note"><p>¿Llevás billetes? Contalos una vez y la app separa efectivo de billetera virtual.</p><button class="btn" data-act="count">Contar efectivo</button></div>`}
+    <h2>Para qué está</h2><div class="stack" aria-hidden="true">${parts.filter(p => p[1] > 0).map(p => `<i style="flex:${p[1] / sum};background:${p[2]}"></i>`).join('')}</div>
     <ul>${parts.map(p => `<li class="row"><span class="key" style="--k:${p[2]}">${p[0]}</span>${usd(p[1])}</li>`).join('')}</ul>
     ${c.phase === 'during' ? `<h2>Gastos de hoy</h2>${list.length ? `<ul>${list.map(expenseRow).join('')}</ul>` : '<p class="soft">Todavía no cargaste nada. Tocá el + para anotar el primero.</p>'}` : ''}`;
 }
 
+const transferRow = m => `<li><button class="row" data-act="transfer" data-id="${esc(m.id)}"><span><b>${DIRS[m.dir]}</b><small>No cuenta como gasto</small></span><span class="num soft">${esc(money(m.amount, m.cur))}</span></button></li>`;
 function viewGastos() {
-  const days = {}; for (const e of state.expenses) (days[e.date] ??= []).push(e);
-  const keys = Object.keys(days).sort().reverse();
-  return `<h1>Gastos</h1>${keys.length ? keys.map(d => `<h2 style="display:flex;justify-content:space-between;gap:12px"><span>${esc(long(d))}</span>${usd(days[d].reduce((a, e) => a + e.amount * e.rate, 0))}</h2><ul>${days[d].slice().reverse().map(expenseRow).join('')}</ul>`).join('')
-    : '<p>Acá vas a ver todo lo que gastes, día por día.</p><div class="btns"><button class="btn main" data-act="new-expense">Cargar gasto</button></div>'}`;
+  const days = {}, moves = {}, shows = e => payFilter === 'todos' || e.pay === payFilter;
+  for (const e of state.expenses) if (shows(e)) (days[e.date] ??= []).push(e);
+  for (const m of state.transfers) { days[m.date] ??= []; (moves[m.date] ??= []).push(m); }
+  const keys = Object.keys(days).sort().reverse(), any = state.expenses.length || state.transfers.length;
+  return `<div class="top"><h1>Gastos</h1>${any ? picker() : ''}</div>${any ? chips('payFilter', { todos: 'Todos', efectivo: 'Efectivo', tarjeta: 'Billetera' }, payFilter) : ''}${keys.length ? keys.map(d => `<h2 style="display:flex;justify-content:space-between;gap:12px"><span>${esc(long(d))}</span><span class="num">${money(+days[d].reduce((a, e) => a + spentIn(e), 0).toFixed(2), disp())}</span></h2><ul>${days[d].slice().reverse().map(expenseRow).join('')}${(moves[d] || []).map(transferRow).join('')}</ul>`).join('')
+    : any ? '<p class="soft" style="margin-top:20px">No hay gastos con este medio de pago.</p>' : '<p>Acá vas a ver todo lo que gastes, día por día.</p><div class="btns"><button class="btn main" data-act="new-expense">Cargar gasto</button></div>'}`;
 }
 
-const sameNight = (a, b) => ['type', 'city', 'amount', 'cur', 'status', 'rate'].every(k => (a[k] ?? '') === (b[k] ?? ''));
+const sameNight = (a, b) => ['type', 'city', 'amount', 'cur', 'status', 'rate', 'pay'].every(k => (a[k] ?? '') === (b[k] ?? ''));
 function viewNoches() {
   const s = state.settings, c = compute(state, today()), nights = range(s.start, addDays(s.end, -1));
   const lead = (new Date(s.start + 'T00:00:00Z').getUTCDay() + 6) % 7;
   const cells = nights.map((d, i) => { const n = nightOf(state, d);
-    const sub = { free: 'gratis', transit: 'viaje', tbd: '?', paid: n0(toUSD(n, s.rates)) }[n.type];
+    const sub = { free: 'gratis', transit: 'viaje', tbd: '?', paid: n0(conv(toUSD(n, s.rates))) }[n.type];
     const day = +d.slice(8), m = i === 0 || day === 1 ? ' ' + fdate(d, { month: 'short' }) : '';
     return `<button class="${n.type}${d === today() ? ' now' : ''}" data-act="night" data-d="${d}" aria-label="${esc(long(d))}: ${NTYPES[n.type]}${n.city ? ', ' + esc(n.city) : ''}">${day}${m ? `<small>${esc(m.trim())}</small>` : ''}<small>${sub}</small></button>`; });
   const blocks = [];
   for (const d of nights) { const n = nightOf(state, d), b = blocks.at(-1); if (b && sameNight(b.n, n)) { b.to = d; b.k++; } else blocks.push({ from: d, to: d, k: 1, n }); }
   const colors = { paid: 'var(--mid)', free: 'var(--tile)', transit: 'var(--accent)' };
-  return `<h1>Noches y pasajes</h1>
+  return `<div class="top"><h1>Noches</h1>${picker()}</div>
     <div class="cal">${['lu', 'ma', 'mi', 'ju', 'vi', 'sá', 'do'].map(x => `<span>${x}</span>`).join('')}${'<i></i>'.repeat(lead)}${cells.join('')}</div>
     <ul class="legend">${['free', 'paid', 'transit'].map(k => `<li class="key" style="--k:${colors[k]}">${NTYPES[k]}: ${c.count[k]}</li>`).join('')}<li>? Sin definir: ${c.count.tbd}</li></ul>
     ${c.count.tbd ? `<p class="soft" style="margin-top:10px">Las noches sin definir reservan ${usd(s.nightEstimate)} cada una.</p>` : ''}
-    <h2>Estadías</h2><ul>${blocks.map(b => `<li><button class="row" data-act="night" data-d="${b.from}" data-to="${b.to}"><span><b>${esc(b.n.city || NTYPES[b.n.type])}</b><small>${plural(b.k, 'noche', 'noches')} desde el ${short(b.from)}${b.n.city ? ', ' + NTYPES[b.n.type].toLowerCase() : ''}</small></span><span class="num">${b.n.type === 'paid' ? `${esc(money(b.n.amount, b.n.cur))} por noche<small>${STATUS[b.n.status]}</small>` : b.n.type === 'tbd' ? `<small>${n0(b.k * nightCost(state, b.n))} USD estimados</small>` : ''}</span></button></li>`).join('')}</ul>
+    <h2>Estadías</h2><ul>${blocks.map(b => `<li><button class="row" data-act="night" data-d="${b.from}" data-to="${b.to}"><span><b>${esc(b.n.city || NTYPES[b.n.type])}</b><small>${plural(b.k, 'noche', 'noches')} desde el ${short(b.from)}${b.n.city ? ', ' + NTYPES[b.n.type].toLowerCase() : ''}</small></span><span class="num">${b.n.type === 'paid' ? `${esc(money(b.n.amount, b.n.cur))} por noche<small>${STATUS[b.n.status]}</small>` : b.n.type === 'tbd' ? `<small>${usd(b.k * nightCost(state, b.n))} estimados</small>` : ''}</span></button></li>`).join('')}</ul>
     <h2>Pasajes y reservas</h2>
     <p class="soft">Trenes, vuelos y entradas caras. Se apartan enteros, así un gasto grande no te arruina el día.</p>
     <ul>${state.bookings.slice().sort((a, b) => a.date < b.date ? -1 : 1).map(b => `<li><button class="row" data-act="booking" data-id="${esc(b.id)}"><span><b>${esc(b.name)}</b><small>${short(b.date)}</small></span><span class="num">${esc(money(b.amount, b.cur))}<small>${STATUS[b.status]}</small></span></button></li>`).join('')}</ul>
@@ -181,16 +195,32 @@ function openNight(d, to) {
   sheet('Dónde dormís', 'night', `<div class="two"><label>Primera noche<input type="date" name="from" ${lim} value="${d}"></label><label>Última noche<input type="date" name="to" ${lim} value="${to || d}"></label></div>
     <fieldset><legend>Hospedaje</legend>${chips('type', { free: 'Gratis', paid: 'Pago', transit: 'En viaje', tbd: 'Sin definir' }, n.type === 'tbd' ? 'free' : n.type)}</fieldset>
     <label>Ciudad<input name="city" maxlength="40" autocomplete="off" value="${esc(n.city)}"></label>
-    <div id="pay" style="display:grid;gap:20px">${amountField(n.amount).replace('Monto', 'Precio por noche')}<fieldset><legend>Moneda</legend>${chips('cur', CURS, n.cur || 'EUR')}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, n.status || 'pending')}</fieldset></div>`);
+    <div id="pay" style="display:grid;gap:20px">${amountField(n.amount).replace('Monto', 'Precio por noche')}<fieldset><legend>Moneda</legend>${chips('cur', CURS, n.cur || 'EUR')}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, n.status || 'pending')}</fieldset>${paidWith(n.pay)}</div>`);
   togglePay();
 }
-const togglePay = () => { const p = $('#pay'); if (p) p.style.display = $('#sheet [name=type]:checked')?.value === 'paid' ? 'grid' : 'none'; };
+const paidWith = v => `<fieldset id="paid-with"><legend>Con qué lo pagaste</legend>${chips('pay', PAYS, v || 'tarjeta')}</fieldset>`;
+function openTransfer(id) {
+  const m = state.transfers.find(x => x.id === id) || { dir: 'toCash', cur: state.settings.lastCur, date: today() };
+  sheet(id ? 'Editar movimiento' : 'Mover plata', 'transfer', `<fieldset><legend>Qué hiciste</legend>${chips('dir', DIRS, m.dir)}</fieldset>${amountField(m.amount)}
+    <fieldset><legend>Moneda</legend>${chips('cur', CURS, m.cur)}</fieldset>
+    ${id ? '' : '<label>Comisión<small>En la misma moneda. Se anota como gasto de la billetera</small><input name="fee" inputmode="decimal" autocomplete="off" placeholder="Opcional"></label>'}
+    <label>Fecha<input type="date" name="date" value="${m.date}"></label>
+    ${id ? `<button class="btn del" type="button" data-act="del-transfer" data-id="${esc(id)}">Borrar movimiento</button>` : ''}`, { id: id || '' });
+}
+function openCount() {
+  sheet('Contar efectivo', 'count', `<p>Anotá los billetes y monedas que tenés ahora. Lo que falte para llegar a tu plata total se toma como billetera virtual.</p><p class="soft">Si te falta cargar algún gasto en efectivo, cargalo antes.</p>
+    <div class="two">${Object.keys(CURS).map(k => `<label>${k}<input name="c${k}" inputmode="decimal" autocomplete="off" placeholder="0"></label>`).join('')}</div>`);
+}
+const togglePay = () => {
+  const w = $('#paid-with'); if (w) w.style.display = $('#sheet [name=status]:checked')?.value === 'paid' ? '' : 'none';
+  const p = $('#pay'); if (p) p.style.display = $('#sheet [name=type]:checked')?.value === 'paid' ? 'grid' : 'none'; };
 function openBooking(id) {
   const b = state.bookings.find(x => x.id === id) || { cur: 'EUR', status: 'pending', date: today() < state.settings.start ? state.settings.start : today() };
   sheet(id ? 'Editar reserva' : 'Nueva reserva', 'booking', `<label>Qué es<input name="name" maxlength="60" autocomplete="off" placeholder="Tren, vuelo, excursión" value="${esc(b.name)}"></label>${amountField(b.amount)}
-    <fieldset><legend>Moneda</legend>${chips('cur', CURS, b.cur)}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, b.status)}</fieldset>
+    <fieldset><legend>Moneda</legend>${chips('cur', CURS, b.cur)}</fieldset><fieldset><legend>Estado</legend>${chips('status', STATUS, b.status)}</fieldset>${paidWith(b.pay)}
     <label>Fecha<input type="date" name="date" value="${b.date}"></label>
     ${id ? `<button class="btn del" type="button" data-act="del-booking" data-id="${esc(id)}">Borrar reserva</button>` : ''}`, { id: id || '' });
+  togglePay();
 }
 // Al marcar "pagado" se congela la cotización; si nada cambió, se conserva la que tenía.
 const freeze = (o, old) => { if (o.status === 'paid') o.rate = old?.status === 'paid' && old.cur === o.cur && old.rate ? old.rate : state.settings.rates[o.cur]; return o; };
@@ -216,7 +246,7 @@ document.addEventListener('submit', ev => {
     if (v.type === 'paid' && !(amt > 0)) return fail('Escribí el precio por noche.', 'amount');
     for (const d of range(v.from, v.to)) {
       const n = { type: v.type, city: v.city.trim() };
-      state.nights[d] = v.type === 'paid' ? freeze({ ...n, amount: amt, cur: v.cur, status: v.status }, state.nights[d]) : n;
+      state.nights[d] = v.type === 'paid' ? freeze({ ...n, amount: amt, cur: v.cur, status: v.status, ...(v.status === 'paid' ? { pay: v.pay } : {}) }, state.nights[d]) : n;
     }
     $('#sheet').close(); commit(); toast('Noches guardadas');
   } else if (kind === 'booking') {
@@ -224,9 +254,24 @@ document.addEventListener('submit', ev => {
     if (!(amt > 0)) return fail('Escribí un monto mayor que cero.', 'amount');
     if (!v.date) return fail('Elegí una fecha.', 'date');
     const old = state.bookings.find(x => x.id === f.dataset.id);
-    const b = freeze({ id: old?.id || uid(), name: v.name.trim(), date: v.date, amount: amt, cur: v.cur, status: v.status }, old);
+    const b = freeze({ id: old?.id || uid(), name: v.name.trim(), date: v.date, amount: amt, cur: v.cur, status: v.status, ...(v.status === 'paid' ? { pay: v.pay } : {}) }, old);
     if (old) state.bookings[state.bookings.indexOf(old)] = b; else state.bookings.push(b);
     $('#sheet').close(); commit(); toast('Reserva guardada');
+  } else if (kind === 'transfer') {
+    const fee = v.fee?.trim() ? parseAmount(v.fee) : 0;
+    if (!(amt > 0)) return fail('Escribí un monto mayor que cero.', 'amount');
+    if (Number.isNaN(fee)) return fail('Escribí un número válido o dejá la comisión vacía.', 'fee');
+    if (!v.date) return fail('Elegí una fecha.', 'date');
+    const old = state.transfers.find(x => x.id === f.dataset.id), rate = old?.cur === v.cur ? old.rate : s.rates[v.cur];
+    const m = { id: old?.id || uid(), date: v.date, amount: amt, cur: v.cur, rate, dir: v.dir };
+    if (old) state.transfers[state.transfers.indexOf(old)] = m; else state.transfers.push(m);
+    if (fee > 0) state.expenses.push({ id: uid(), date: v.date, amount: fee, cur: v.cur, rate, cat: 'otros', pay: 'tarjeta', note: 'Comisión' });
+    $('#sheet').close(); commit(); toast('Movimiento guardado');
+  } else if (kind === 'count') {
+    let sum = 0;
+    for (const k of Object.keys(CURS)) { const t = v['c' + k].trim(), x = t ? parseAmount(t) : 0; if (Number.isNaN(x)) return fail('Escribí un número válido.', 'c' + k); sum += x * s.rates[k]; }
+    s.cashStart = (s.cashStart ?? 0) + sum - compute(state, today()).notes;
+    $('#sheet').close(); commit(); toast('Efectivo actualizado');
   } else {
     const o = { total: parseAmount(v.total), buffer: v.buffer.trim() ? parseAmount(v.buffer) : 0, nightEstimate: v.nightEstimate.trim() ? parseAmount(v.nightEstimate) : 0 };
     if (!(o.total > 0)) return fail('Escribí con cuánta plata viajás, en USD.', 'total');
@@ -260,7 +305,7 @@ async function exportCopy() {
 $('#file').addEventListener('change', async ev => {
   const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
   let x; try { x = JSON.parse(await f.text()); } catch {}
-  if (!validate(x)) return toast('Ese archivo no es una copia de esta app.');
+  if (validate(x)) x.transfers ??= []; else return toast('Ese archivo no es una copia de esta app.');
   const go = () => { const prev = state; state = x; storageError = ''; view = 'hoy'; commit(); toast('Copia importada', 'Deshacer', () => { state = prev; commit(); }); };
   if (!state.settings.total && !state.expenses.length) return go();
   ask('¿Reemplazar los datos?', `La copia tiene ${plural(x.expenses.length, 'gasto', 'gastos')}. Reemplaza los ${state.expenses.length} que hay ahora en el celular.`, 'Reemplazar', go);
@@ -292,6 +337,7 @@ document.addEventListener('click', ev => {
   ({
     'new-expense': () => openExpense(), 'edit-expense': () => openExpense(id), 'del-expense': () => remove('expenses', id, 'Gasto borrado'),
     night: () => openNight(d, to), booking: () => openBooking(id), 'del-booking': () => remove('bookings', id, 'Reserva borrada'),
+    transfer: () => openTransfer(id), count: openCount, 'del-transfer': () => remove('transfers', id, 'Movimiento borrado'),
     close: () => $('#sheet').close(), export: exportCopy, import: () => $('#file').click(), rates: () => fetchRates(true),
     toast: () => { $('#toast').className = ''; undo?.(); undo = null; },
     update: () => updateReady?.postMessage('skip'),
@@ -299,7 +345,9 @@ document.addEventListener('click', ev => {
   })[act]?.();
 });
 document.addEventListener('change', ev => {
-  if (ev.target.name === 'type') togglePay();
+  if (ev.target.id === 'disp') { state.settings.display = ev.target.value; commit(); $('#disp')?.focus({ preventScroll: true }); }
+  if (ev.target.name === 'payFilter') { payFilter = ev.target.value; render(); $('[name=payFilter]:checked')?.focus({ preventScroll: true }); }
+  if (['type', 'status'].includes(ev.target.name)) togglePay();
   if (ev.target.name === 'from') { const t = $('#sheet [name=to]'); if (t.value < ev.target.value) t.value = ev.target.value; }
   if (ev.target.id === 'sim' && ev.target.value) { simDate = ev.target.value; render(); }
 });

@@ -28,6 +28,11 @@ small,.soft{color:var(--soft);font-size:15px}
 .meter i{display:block;height:100%;background:var(--accent)}
 .hero.over .meter i{background:var(--bad)}
 
+.top{display:flex;justify-content:space-between;align-items:center;gap:14px}
+.top h1{flex:1}.top>h1+.disp{margin-top:calc(10px + env(safe-area-inset-top))}
+.disp{display:flex;align-items:center;gap:8px;flex:none;font-weight:400;font-size:15px;color:var(--soft)}
+.disp select{width:auto;min-height:44px;margin:0;padding:4px 30px 4px 12px;color:var(--ink);font-size:16px;font-weight:600;background:var(--bg) linear-gradient(45deg,transparent 50%,var(--soft) 50%) no-repeat right 16px center/6px 6px;background-image:linear-gradient(45deg,transparent 50%,var(--soft) 50%),linear-gradient(-45deg,transparent 50%,var(--soft) 50%);background-position:right 17px center,right 11px center}
+
 .row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;width:100%;padding:13px 0;border:0;border-bottom:1px solid var(--line);background:none;text-align:start}
 .row b{font-weight:600}.row small{display:block}
 .row .num{flex:none;font-weight:600;text-align:end}
