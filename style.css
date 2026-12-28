@@ -6,7 +6,7 @@
 [hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.45 Overpass,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-x:clip}
-main{max-width:560px;margin:auto;padding:0 20px calc(120px + env(safe-area-inset-bottom));outline:0}
+main{touch-action:pan-y pinch-zoom;max-width:560px;margin:auto;padding:0 20px calc(120px + env(safe-area-inset-bottom));outline:0}
 h1,h2,p,ul{margin:0;padding:0}ul{list-style:none}
 h1{font-size:28px;line-height:1.1;font-weight:600;padding:calc(28px + env(safe-area-inset-top)) 0 18px}
 h2{font-size:18px;line-height:1.2;font-weight:600;margin:34px 0 10px}

@@ -28,7 +28,7 @@ const long = d => { const s = fdate(d, { weekday: 'long', day: 'numeric', month:
 const short = d => fdate(d, { day: 'numeric', month: 'short' });
 const plural = (n, a, b) => `${n} ${n === 1 ? a : b}`;
 
-let state, view = 'hoy', payFilter = 'todos', simDate = null, storageError = '', updateReady = null, undo = null, toastTimer;
+let dirty = false, state, view = 'hoy', payFilter = 'todos', simDate = null, storageError = '', updateReady = null, undo = null, toastTimer;
 const today = () => simDate || localDate();
 
 /* ---------- Almacenamiento ---------- */
@@ -171,6 +171,7 @@ function viewAjustes() {
 }
 
 function render() {
+  dirty = false;
   const html = { hoy: viewHoy, gastos: viewGastos, noches: viewNoches, ajustes: viewAjustes }[view]();
   $('#view').innerHTML = (PREVIEW ? `<div class="preview">Versión de prueba con datos inventados.<label>Simular el día <input type="date" id="sim" value="${today()}"></label></div>` : '') + html;
   document.querySelectorAll('nav [data-go]').forEach(b => b.dataset.go === view ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
@@ -359,7 +360,7 @@ document.addEventListener('submit', ev => {
   }
 });
 
-document.addEventListener('input', ev => { if (ev.target.name === 'amount') { syncDebit(); syncGot(); } });
+document.addEventListener('input', ev => { if (ev.target.closest('main form')) dirty = true; if (ev.target.name === 'amount') { syncDebit(); syncGot(); } });
 
 /* ---------- Copias y cotización ---------- */
 async function exportCopy() {
@@ -425,6 +426,45 @@ document.addEventListener('change', ev => {
   if (ev.target.name === 'since') { const t = $('#sheet [name=to]'); if (t.value < ev.target.value) t.value = ev.target.value; }
   if (ev.target.id === 'sim' && ev.target.value) { simDate = ev.target.value; render(); }
 });
+/* ---------- Deslizar entre pantallas ---------- */
+const ORDER = ['hoy', 'gastos', 'noches', 'ajustes'];
+{
+  const main = $('#view'), calm = matchMedia('(prefers-reduced-motion:reduce)');
+  let g = null, busy = false; // g: gesto en curso {x, y, t, dx, on}
+  const put = x => main.style.transform = x ? `translateX(${x}px)` : '';
+  const slide = (a, b, ms, easing) => calm.matches ? Promise.resolve()
+    : main.animate([{ transform: `translateX(${a}px)` }, { transform: `translateX(${b}px)` }], { duration: ms, easing }).finished.catch(() => {});
+  const back = async dx => { busy = true; put(0); await slide(dx, 0, 160, 'ease-out'); busy = false; };
+  main.addEventListener('touchstart', e => {
+    const t = e.touches[0];
+    // Los bordes quedan para el gesto "atrás" del sistema; los campos, para mover el cursor.
+    g = busy || e.touches.length > 1 || t.clientX < 24 || t.clientX > innerWidth - 24 || e.target.closest('input,select') ? null
+      : { x: t.clientX, y: t.clientY, t: e.timeStamp, dx: 0, on: false };
+  }, { passive: true });
+  main.addEventListener('touchmove', e => {
+    if (!g) return;
+    if (e.touches.length > 1) { if (g.on) back(g.dx); g = null; return; }
+    const dx = e.touches[0].clientX - g.x, dy = e.touches[0].clientY - g.y;
+    if (!g.on) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { g = null; return; }
+      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      g.on = true;
+    }
+    if (e.cancelable) e.preventDefault();
+    g.dx = ORDER[ORDER.indexOf(view) + (dx < 0 ? 1 : -1)] ? dx : dx / 4; // en los extremos ofrece resistencia
+    put(g.dx);
+  }, { passive: false });
+  main.addEventListener('touchend', async e => {
+    const s = g; g = null; if (!s?.on) return;
+    const to = ORDER[ORDER.indexOf(view) + (s.dx < 0 ? 1 : -1)], fast = Math.abs(s.dx) / (e.timeStamp - s.t) > .4;
+    if (!to || !(Math.abs(s.dx) > innerWidth * .28 || (fast && Math.abs(s.dx) > 40))) return back(s.dx);
+    if (dirty) { back(s.dx); return toast('Guardá los cambios antes de pasar de pantalla.'); }
+    busy = true; const w = Math.sign(s.dx) * innerWidth;
+    await slide(s.dx, w, 110, 'ease-in'); put(0); go(to); await slide(-w * .6, 0, 170, 'ease-out'); busy = false;
+  });
+  main.addEventListener('touchcancel', () => { if (g?.on) back(g.dx); g = null; });
+}
+
 // Al volver a la app puede haber cambiado el día.
 let shown = today();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (today() !== shown) { shown = today(); if (view !== 'ajustes') render(); } fetchRates(); } });
